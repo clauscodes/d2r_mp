@@ -22,6 +22,8 @@ constexpr int kPingEveryMs = 20'000;
 constexpr int kTrafficLogEvery = 3;  // pings: a traffic line a minute
 constexpr const char* kPing = "{\"t\":\"ping\"}";
 
+std::atomic<bool> g_detaching {false};  // SetDetaching()
+
 std::wstring Wide(const std::string& s) {
 	if (s.empty()) return {};
 	const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
@@ -164,7 +166,10 @@ public:
 		return out;
 	}
 
+	// Closes the handles in order: the WebSocket (Close), then the connection,
+	// then the session. The request handle closed after the upgrade.
 	~WebSocket() {
+		if (g_detaching) return;  // left to the OS
 		Close(1000, "");
 		if (connect_) WinHttpCloseHandle(connect_);
 		if (session_) WinHttpCloseHandle(session_);
@@ -213,6 +218,7 @@ public:
 			closed_ = true;
 			ws = ws_;
 		}
+		if (g_detaching) return;
 		WinHttpWebSocketShutdown(ws, code, const_cast<char*>(reason.data()), static_cast<DWORD>(reason.size()));
 		WinHttpCloseHandle(ws);
 	}
@@ -367,7 +373,22 @@ void HostRelay::LogTotal() {
 	if (!totalLogged_.exchange(true)) Log(opt_.log, "relay host: traffic in all, " + traffic_.Total());
 }
 
+// At detach nothing is called and nothing joined: at process exit the threads
+// are gone, and a join under the loader lock would never return.
+void HostRelay::Abandon() {
+	stop_ = true;
+	if (reader_.joinable()) reader_.detach();
+	if (pinger_.joinable()) pinger_.detach();
+	for (auto& t : threads_)
+		if (t.joinable()) t.detach();
+	(void)ws_.release();
+}
+
 void HostRelay::Stop() {
+	if (g_detaching) {
+		Abandon();
+		return;
+	}
 	if (stop_.exchange(true) && !reader_.joinable()) return;
 	if (ws_) ws_->Close(1000, "host left");
 	if (reader_.joinable()) reader_.join();
@@ -627,7 +648,18 @@ void JoinRelay::Run() {
 	if (!stop_ && opt_.ended) opt_.ended(why);
 }
 
+void JoinRelay::Abandon() {
+	stop_ = true;
+	if (runner_.joinable()) runner_.detach();
+	if (pinger_.joinable()) pinger_.detach();
+	(void)ws_.release();
+}
+
 void JoinRelay::Stop() {
+	if (g_detaching) {
+		Abandon();
+		return;
+	}
 	stop_ = true;
 	if (ws_) ws_->Close(1000, "stopped");
 	CloseSocket(listener_);
@@ -635,6 +667,66 @@ void JoinRelay::Stop() {
 	if (runner_.joinable()) runner_.join();
 	if (pinger_.joinable()) pinger_.join();
 	ws_.reset();
+}
+
+// --- going down -----------------------------------------------------------------
+
+void SetDetaching() {
+	g_detaching = true;
+}
+
+bool Detaching() {
+	return g_detaching;
+}
+
+namespace {
+
+struct StopJob {
+	std::shared_ptr<HostRelay> host;
+	std::shared_ptr<JoinRelay> join;
+	HANDLE done = nullptr;     // the thread's own copy of the event
+	HMODULE module = nullptr;  // a reference on the module this code is in
+};
+
+DWORD WINAPI StopThread(void* param) {
+	auto* job = static_cast<StopJob*>(param);
+	if (job->host) job->host->Stop();
+	if (job->join) job->join->Stop();
+	const HANDLE done = job->done;
+	const HMODULE module = job->module;
+	delete job;  // the last references, usually: the destructors find them stopped
+	SetEvent(done);
+	CloseHandle(done);
+	if (module) FreeLibraryAndExitThread(module, 0);
+	return 0;
+}
+
+}  // namespace
+
+bool StopWithin(std::shared_ptr<HostRelay> host, std::shared_ptr<JoinRelay> join, int capMs) {
+	if (!host && !join) return true;
+	if (g_detaching) return false;  // the destructors leave everything to the OS
+	HMODULE module = nullptr;
+	GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&StopThread), &module);
+	const HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	HANDLE threadsCopy = nullptr;
+	if (done) DuplicateHandle(GetCurrentProcess(), done, GetCurrentProcess(), &threadsCopy, 0, FALSE, DUPLICATE_SAME_ACCESS);
+	auto* job = new StopJob {host, join, threadsCopy, module};
+	const HANDLE thread = threadsCopy ? CreateThread(nullptr, 0, StopThread, job, 0, nullptr) : nullptr;
+	if (!thread) {
+		// No thread: stopped here, without the cap.
+		if (threadsCopy) CloseHandle(threadsCopy);
+		if (module) FreeLibrary(module);
+		delete job;
+		if (done) CloseHandle(done);
+		if (host) host->Stop();
+		if (join) join->Stop();
+		return true;
+	}
+	CloseHandle(thread);
+	const bool inTime = WaitForSingleObject(done, static_cast<DWORD>(std::max(0, capMs))) == WAIT_OBJECT_0;
+	CloseHandle(done);
+	return inTime;
 }
 
 }  // namespace rooms::net

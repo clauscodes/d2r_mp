@@ -35,3 +35,11 @@ add_test(NAME d2r_rooms_tests COMMAND d2r_rooms_tests)
 # Needs a running relay: relay_e2e ws://127.0.0.1:8080 (see relay/README.md).
 add_executable(relay_e2e tests/relay_e2e.cpp)
 target_link_libraries(relay_e2e PRIVATE d2r_rooms_net)
+
+# Quitting with a relay host open (crash report 462): python plugin/tests/exit_test.py
+add_library(exit_plugin SHARED tests/exit_plugin.cpp)
+target_link_libraries(exit_plugin PRIVATE d2r_rooms_net)
+add_library(exit_plugin_old SHARED tests/exit_plugin.cpp)
+target_link_libraries(exit_plugin_old PRIVATE d2r_rooms_net)
+target_compile_definitions(exit_plugin_old PRIVATE EXIT_PLUGIN_OLD)
+add_executable(exit_test tests/exit_test.cpp)

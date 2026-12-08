@@ -1530,6 +1530,29 @@ void StopHosting(bool removeFromBoard) {
 	OnUi(ApplyLayout);
 }
 
+// The game quits (FrontEndNavigation:ToExit) or the plugin unloads: the relay
+// sockets close now, while the process still runs, at most kExitCapMs. Left
+// open, a quit through a relay crashed in webio.dll 5 s later (report 462).
+// The room itself stays on the board until its heartbeat runs out.
+constexpr int kExitCapMs = 1000;
+
+void CloseRelaysForExit(const char* why) {
+	++g_hostSession;  // nothing starts or restarts a relay after this
+	std::shared_ptr<net::HostRelay> host;
+	std::shared_ptr<net::JoinRelay> join;
+	{
+		std::lock_guard lock(g_mu);
+		host.swap(g_hostRelay);
+		join.swap(g_joinRelay);
+	}
+	if (!host && !join) return;
+	const auto started = std::chrono::steady_clock::now();
+	const bool inTime = net::StopWithin(host, join, kExitCapMs);
+	const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count();
+	if (inTime) Log("%s: relay closed in %lld ms", why, static_cast<long long>(ms));
+	else Log("%s: relay still closing after %lld ms; going on without it", why, static_cast<long long>(ms));
+}
+
 // Reads d2r-rooms.ini beside the DLL (written with ours when missing) and
 // returns whether the bridge is on.
 bool LoadRelayConfig() {
@@ -1788,6 +1811,10 @@ D2RL::SharedEvents::UiMessageAction __cdecl OnUiMessage(const D2RL::PluginContex
 		if (command == "ToTCPIP") {
 			OnUi([] { ShowPanel(true); });
 			Refresh();
+		} else if (command == "ToExit") {
+			// Here, on the UI thread, before the game goes on to quit.
+			CloseRelaysForExit("exit");
+			OnUi(CloseLoaderUi);
 		} else {
 			// Leaving the front-end screen (into a game too): D2R unloads the
 			// panels, D2RLoader's window included, without its Close message.
@@ -2077,12 +2104,18 @@ D2RL_PLUGIN_EXPORT void D2RLoaderUnloadPlugin() noexcept {
 	// D2RLoader cancels open requests on unload; an open room expires on the
 	// board a few minutes after its heartbeat stops.
 	StopHeartbeat();
-	++g_hostSession;
-	std::shared_ptr<net::HostRelay> relay;
-	{
-		std::lock_guard lock(g_mu);
-		relay.swap(g_hostRelay);
+	CloseRelaysForExit("unload");
+}
+
+// Detaching (process exit, or an unload D2RLoader did not announce): under the
+// loader lock, with the other threads already gone at process exit. No
+// WinHTTP, no Winsock, no joins from here on: what is still open stays to the
+// OS. A thread object still joinable at the static destructors would end the
+// process in std::terminate. extern "C", or the CRT's own empty DllMain links.
+extern "C" BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
+	if (reason == DLL_PROCESS_DETACH) {
+		rooms::net::SetDetaching();
+		if (g_heartbeat.joinable()) g_heartbeat.detach();
 	}
-	if (relay) relay->Stop();
-	StopJoinRelay();
+	return TRUE;
 }

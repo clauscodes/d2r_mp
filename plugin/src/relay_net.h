@@ -95,6 +95,7 @@ private:
 	void Send(const std::string& frame);
 	void ClosePipe(uint8_t n, bool tellRelay);
 	void LogTotal();
+	void Abandon();
 
 	Options opt_;
 	std::string room_, secret_, joinKey_;
@@ -136,6 +137,7 @@ public:
 
 private:
 	void Run();
+	void Abandon();
 	Options opt_;
 	net::Traffic traffic_;
 	std::unique_ptr<WebSocket> ws_;
@@ -146,5 +148,22 @@ private:
 	std::atomic<bool> connected_ {false};
 	std::mutex sendMu_;
 };
+
+// --- going down -----------------------------------------------------------------
+
+// The DLL is detaching (DllMain's DLL_PROCESS_DETACH, under the loader lock,
+// other threads already gone at process exit). From then on Stop() and the
+// destructors call no WinHTTP or Winsock and join no thread: the handles and
+// threads are left to the OS. WinHTTP called there took the game down in
+// webio.dll (crash report 462).
+void SetDetaching();
+bool Detaching();
+
+// Stops both (either may be null) on a thread of its own and waits at most
+// `capMs`: a WebSocket close to the relay, the receive thread woken and
+// joined, then the handles closed. The thread holds a reference on the module
+// it runs in, so an unload waits for it rather than unmapping its code. True
+// when both stopped within the cap; false leaves the thread finishing alone.
+bool StopWithin(std::shared_ptr<HostRelay> host, std::shared_ptr<JoinRelay> join, int capMs);
 
 }  // namespace rooms::net

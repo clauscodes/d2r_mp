@@ -122,8 +122,14 @@ UPnP / PCP / NAT-PMP could not open the router), the room goes through a relay
   way (`relay join: traffic up 2345 B/s 25.0 msg/s, down ...`; the host's
   covers all its joiners). Messages into the relay are what Cloudflare bills.
 
+- **Quitting:** when the game quits (`FrontEndNavigation:ToExit`) or the plugin
+  unloads, the relay sockets get a WebSocket close and their threads end before
+  the process goes down, at most 1 s (`exit: relay closed in 31 ms` in the log).
+  Left open, quitting after hosting through a relay crashed in `webio.dll`.
+  At process exit itself (DllMain) nothing of WinHTTP is called any more.
+
 All network work runs on the plugin's own threads (WinHTTP WebSockets,
-Winsock), never on the UI or game thread.
+Winsock), never on the UI or game thread; only the quit waits for the close.
 
 ## Build
 
@@ -132,6 +138,7 @@ cmake -S plugin -B plugin/build -G "Visual Studio 18 2026" -A x64
 cmake --build plugin/build --config Release
 plugin/build/Release/d2r_rooms_tests.exe
 plugin/build/Release/relay_e2e.exe ws://127.0.0.1:8080   # with a relay running (relay/README.md)
+python plugin/tests/exit_test.py                           # quitting with a relay host open; a wss:// url for a real relay
 ```
 
 ## Version 0.1 is a probe
